@@ -73,7 +73,7 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 
 use crate::error::{Error, WaitError};
-use crate::futex::{Waiters, SPIN_ATTEMPTS};
+use crate::futex::{Parked, SPIN_ATTEMPTS};
 use crate::shmem::Region;
 use crate::{CacheAlignedAtomicSize, DEFAULT_QUEUE_IDENTIFIER, VERSION};
 
@@ -391,8 +391,8 @@ struct SharedQueueHeader {
     payload_size: usize,
     payload_align: usize,
     identifier: u64,
-    /// Count of consumers blocked waiting for any lane to publish.
-    waiters: Waiters,
+    /// Set while a consumer may be blocked waiting for any lane to publish.
+    parked: Parked,
     /// Futex word for blocked consumers: bumped only when a publish wakes one
     /// (the lane cursors carry the data; this only breaks a racing wait).
     wake_seq: CacheAlignedAtomicSize,
@@ -416,7 +416,7 @@ impl SharedQueueHeader {
             payload_size: layout.payload_layout.size(),
             payload_align: layout.payload_layout.align(),
             identifier,
-            waiters: Waiters::default(),
+            parked: Parked::default(),
             wake_seq: CacheAlignedAtomicSize::default(),
         };
         // SAFETY: caller guarantees valid, uniquely-owned storage for the header.
@@ -740,7 +740,7 @@ impl SharedQueue {
     /// checks, pairing with the consumer-join fence.
     fn wake(&self) {
         let header = self.header();
-        header.waiters.bump_and_wake(&header.wake_seq);
+        header.parked.wake(&header.wake_seq);
     }
 
     /// Blocks until `check` succeeds or `timeout` elapses, sleeping on the global
@@ -756,7 +756,7 @@ impl SharedQueue {
         let spins = (SPIN_ATTEMPTS / self.producer_slots).max(1);
         let header = self.header();
         header
-            .waiters
+            .parked
             .wait_for(&header.wake_seq, spins, timeout, check)
     }
 
@@ -2842,6 +2842,28 @@ mod tests {
                 c.reserve_read_timeout(Duration::from_millis(5)),
                 Err(WaitError::Timeout)
             ));
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_consumer_that_stopped_waiting_costs_the_publishers_one_wake() {
+        for create in producer_creators() {
+            let mut first = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 2,
+                consumer_slots: 1,
+            });
+            let mut second = first.broadcast_handle().producer().unwrap();
+            let mut c = first.broadcast_handle().consumer().unwrap();
+            assert!(c.read_timeout(Duration::from_millis(5)).is_err());
+
+            first.try_write(1).unwrap();
+            second.try_write(2).unwrap();
+            first.try_write(3).unwrap();
+
+            let wakes = first.queue.header().wake_seq.load(Ordering::Relaxed);
+            assert_eq!(wakes, 1);
         }
     }
 

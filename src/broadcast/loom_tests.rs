@@ -105,21 +105,21 @@ fn replacement_producer_respects_joining_consumer() {
     });
 }
 
-// Tests the waiter registration and broadcast wake-counter protocol. Publication
-// racing with registration, the condition recheck, or compare-and-sleep must
-// either be observed before sleeping or wake the consumer; no wake may be lost.
+// Tests the parked flag and broadcast wake-counter protocol. Publication
+// racing with parking, the condition recheck, or compare-and-sleep must either
+// be observed before sleeping or wake the consumer; no wake may be lost.
 #[test]
 fn publication_wakes_waiter() {
     loom::model(|| {
-        let waiters = Arc::new(Waiters::default());
+        let parked = Arc::new(Parked::default());
         let published = Arc::new(AtomicUsize::new(0));
         let wake_word = Arc::new(AtomicUsize::new(0));
         let consumer = {
-            let waiters = waiters.clone();
+            let parked = parked.clone();
             let published = published.clone();
             let wake_word = wake_word.clone();
             thread::spawn(move || {
-                waiters
+                parked
                     .wait_for(&wake_word, 0, Duration::MAX, || {
                         (published.load(Ordering::Acquire) == 1).then_some(())
                     })
@@ -128,7 +128,44 @@ fn publication_wakes_waiter() {
         };
 
         published.store(1, Ordering::Release);
-        waiters.bump_and_wake(&wake_word);
+        parked.wake(&wake_word);
         consumer.join().unwrap();
+    });
+}
+
+// Two publishers race one parked consumer: the one that finds the flag already
+// cleared skips the wake, and the consumer must still see both publications.
+#[test]
+fn a_publisher_that_finds_the_flag_cleared_loses_no_wake() {
+    // Bound this three-thread race for CI runtime.
+    let mut model = loom::model::Builder::new();
+    model.preemption_bound = Some(2);
+    model.check(|| {
+        let parked = Arc::new(Parked::default());
+        let published = Arc::new([AtomicUsize::new(0), AtomicUsize::new(0)]);
+        let wake_word = Arc::new(AtomicUsize::new(0));
+        let publishers: Vec<_> = (0..2)
+            .map(|lane| {
+                let parked = parked.clone();
+                let published = published.clone();
+                let wake_word = wake_word.clone();
+                thread::spawn(move || {
+                    published[lane].store(1, Ordering::Release);
+                    parked.wake(&wake_word);
+                })
+            })
+            .collect();
+
+        parked
+            .wait_for(&wake_word, 0, Duration::MAX, || {
+                published
+                    .iter()
+                    .all(|lane| lane.load(Ordering::Acquire) == 1)
+                    .then_some(())
+            })
+            .unwrap();
+        for publisher in publishers {
+            publisher.join().unwrap();
+        }
     });
 }
