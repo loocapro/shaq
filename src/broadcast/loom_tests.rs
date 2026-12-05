@@ -8,8 +8,12 @@ use loom::thread;
 const CAPACITY: usize = 1;
 
 fn broadcast() -> Broadcast<usize> {
+    broadcast_with_capacity(CAPACITY)
+}
+
+fn broadcast_with_capacity(capacity: usize) -> Broadcast<usize> {
     let config = BroadcastConfig {
-        capacity: CAPACITY,
+        capacity,
         producer_slots: 1,
         consumer_slots: 1,
     };
@@ -55,6 +59,42 @@ fn joining_consumer_protects_unread_cell() {
         );
 
         // Only dropping the guard may release the cell through consumer progress.
+        drop(guard);
+    });
+}
+
+// Tests the retained join: a consumer that starts at the oldest retained cell of
+// a wrapped lane while the producer keeps writing one cell at a time must start
+// at a cell the producer has not overwritten and pin it.
+#[test]
+fn retained_join_protects_its_oldest_cell() {
+    const RETAINED_CAPACITY: usize = 2;
+    loom::model(|| {
+        let broadcast = broadcast_with_capacity(RETAINED_CAPACITY);
+        let mut producer = broadcast.producer().unwrap();
+        for value in 0..RETAINED_CAPACITY {
+            assert!(producer.try_write(value).is_ok());
+        }
+        let writer = thread::spawn(move || {
+            for value in RETAINED_CAPACITY..2 * RETAINED_CAPACITY {
+                let _ = producer.try_write(value);
+            }
+        });
+
+        // SAFETY: `usize` is fully initialized and the producer reserves one
+        // cell at a time.
+        let mut consumer = unsafe { broadcast.slice_consumer_retained(NonZeroUsize::MIN) }.unwrap();
+        let next = consumer.core.next_for_lane(0);
+        let guard = consumer.try_reserve_read();
+        writer.join().unwrap();
+
+        let lane = broadcast.shared_queue.producer_lanes().next().unwrap();
+        let published = lane.published();
+        assert!(published >= next, "publication precedes the join position");
+        assert!(
+            published - next <= RETAINED_CAPACITY,
+            "producer overwrote an unread cell"
+        );
         drop(guard);
     });
 }

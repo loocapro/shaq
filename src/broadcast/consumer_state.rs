@@ -248,6 +248,56 @@ impl LaneConsumerState {
         start
     }
 
+    /// Joins `consumer_index` to this lane at the oldest cell that is safe to
+    /// read, and returns that start sequence.
+    ///
+    /// `max_producer_batch` bounds how many sequences the producer reserves at
+    /// once (clamped to the capacity). With the capacity this is the frontier
+    /// join of [`Self::join`].
+    ///
+    /// The handshake is [`Self::join`]'s. A first publication sample supplies a
+    /// provisional limit, the consumer fences, and a second sample fixes the
+    /// start. Every producer reservation either saw the provisional limit or
+    /// followed a publication fence that precedes ours, so the second sample
+    /// covers its publication.
+    ///
+    /// - A reservation that saw the limit reserves `q..q + n` with
+    ///   `q + n <= provisional_start + capacity`, so it overwrites only
+    ///   sequences below `provisional_start`.
+    /// - A reservation that did not see it started at some `q <= published`
+    ///   (the second sample) and is still unpublished or already counted.
+    ///   Reserving `n <= max_producer_batch` sequences it overwrites at most
+    ///   those below `q + n - capacity`, so below
+    ///   `published + max_producer_batch - capacity`.
+    ///
+    /// The provisional start is chosen not above that bound, so the final start
+    /// sits at or above both. Every sequence from the start up to the
+    /// publication is therefore intact, and the final limit pins them.
+    pub(crate) fn join_retained(
+        &self,
+        consumer_index: usize,
+        max_producer_batch: usize,
+        read_published: impl Fn() -> usize,
+    ) -> usize {
+        let headroom = self.capacity - max_producer_batch.min(self.capacity);
+        let start_for = |published: usize| published.saturating_sub(headroom);
+
+        let provisional_start = start_for(read_published());
+        let provisional_limit = provisional_start.wrapping_add(self.capacity);
+        debug_assert!(provisional_limit != UNCLAIMED);
+        self.limit(consumer_index)
+            .store(provisional_limit, Ordering::Release);
+
+        // Same fence pairing as `join`.
+        fence(Ordering::SeqCst);
+
+        let start = start_for(read_published());
+        let limit = start.wrapping_add(self.capacity);
+        debug_assert!(limit != UNCLAIMED);
+        self.limit(consumer_index).store(limit, Ordering::Release);
+        start
+    }
+
     /// Publishes consumer `consumer_index`'s progress: its next-to-read sequence
     /// `next_to_read`. The slot stores the reserve limit `next_to_read +
     /// capacity` — the lowest sequence the producer may not yet overwrite for

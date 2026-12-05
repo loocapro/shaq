@@ -295,6 +295,36 @@ impl<T> Broadcast<T> {
         SliceConsumer::from_queue(self.shared_queue.clone())
     }
 
+    /// Creates a new [`SliceConsumer`] that starts each lane at the oldest cell
+    /// still retained instead of the publication frontier, so it also receives
+    /// values published before it joined.
+    ///
+    /// The start leaves out the `max_producer_batch` oldest retained cells of a
+    /// lane whose ring has wrapped; a lane that has not wrapped is received
+    /// from its first value. Passing the capacity (or more) joins at the
+    /// frontier, as [`Self::slice_consumer`] does.
+    ///
+    /// The joined consumer pins its cells, so a lane the consumer has not
+    /// drained leaves the producer only `max_producer_batch` cells of headroom
+    /// until it reads; reservations beyond that are refused and counted as
+    /// rejected items.
+    ///
+    /// # Safety
+    /// - The payload must satisfy [`SliceConsumer`]'s full-byte initialization
+    ///   requirement.
+    /// - No producer of this queue may reserve more than `max_producer_batch`
+    ///   cells at once (a single [`Producer::try_reserve_write`] reserves one,
+    ///   [`Producer::try_write_slice`] and [`Producer::try_reserve_write_batch`]
+    ///   reserve their item count). A producer's reservation in flight during the
+    ///   join is not observable, so a larger batch could overwrite a cell this
+    ///   consumer then reads.
+    pub unsafe fn slice_consumer_retained(
+        &self,
+        max_producer_batch: NonZeroUsize,
+    ) -> Result<SliceConsumer, Error> {
+        SliceConsumer::from_queue_retained(self.shared_queue.clone(), max_producer_batch)
+    }
+
     /// Takes over a consumer index whose owner died. A fully joined consumer
     /// resumes where the dead owner left off on each lane. If the owner died
     /// before joining every lane, recovery instead restarts every lane at its
@@ -1153,14 +1183,26 @@ struct ConsumerCore {
 
 impl ConsumerCore {
     fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
+        Self::from_queue_joining(queue, Self::join_lane)
+    }
+
+    fn from_queue_retained(
+        queue: SharedQueue,
+        max_producer_batch: NonZeroUsize,
+    ) -> Result<Self, Error> {
+        Self::from_queue_joining(queue, |lane, index| {
+            Self::join_lane_retained(lane, index, max_producer_batch)
+        })
+    }
+
+    fn from_queue_joining(
+        queue: SharedQueue,
+        join_lane: impl Fn(&ProducerLane, usize) -> usize,
+    ) -> Result<Self, Error> {
         let index = queue.acquire_consumer_index()?;
-        // Cache a view per lane (independent of `queue`) and join each at its
-        // publication frontier.
+        // Cache a view per lane (independent of `queue`) and join each lane.
         let lanes: Box<[ProducerLane]> = queue.producer_lanes().collect();
-        let next_by_lane = lanes
-            .iter()
-            .map(|lane| Self::join_lane(lane, index))
-            .collect();
+        let next_by_lane = lanes.iter().map(|lane| join_lane(lane, index)).collect();
         queue.activate_consumer_index(index);
         Ok(Self {
             queue,
@@ -1214,6 +1256,15 @@ impl ConsumerCore {
     fn join_lane(lane: &ProducerLane, index: usize) -> usize {
         let consumer_state = lane.consumer_state();
         consumer_state.join(index, || lane.published())
+    }
+
+    fn join_lane_retained(
+        lane: &ProducerLane,
+        index: usize,
+        max_producer_batch: NonZeroUsize,
+    ) -> usize {
+        let consumer_state = lane.consumer_state();
+        consumer_state.join_retained(index, max_producer_batch.get(), || lane.published())
     }
 
     fn recover_lane(lane: &ProducerLane, index: usize) -> usize {
@@ -1731,6 +1782,15 @@ impl SliceConsumer {
     fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
         Ok(Self {
             core: ConsumerCore::from_queue(queue)?,
+        })
+    }
+
+    fn from_queue_retained(
+        queue: SharedQueue,
+        max_producer_batch: NonZeroUsize,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            core: ConsumerCore::from_queue_retained(queue, max_producer_batch)?,
         })
     }
 
@@ -2353,6 +2413,147 @@ mod tests {
 
         let guard = consumer.try_read().expect("remaining item");
         assert_eq!(guard.as_slice(), 13u64.to_ne_bytes());
+    }
+
+    fn slice_values(consumer: &mut SliceConsumer) -> Vec<u64> {
+        let mut values = Vec::new();
+        while let Some(guard) = consumer.try_read() {
+            values.push(u64::from_ne_bytes(guard.as_slice().try_into().unwrap()));
+        }
+        values
+    }
+
+    fn retained_consumer(producer: &Producer<Payload>, max_batch: usize) -> SliceConsumer {
+        let max_batch = NonZeroUsize::new(max_batch).unwrap();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized, and
+        // the producer reserves one cell at a time.
+        unsafe {
+            producer
+                .broadcast_handle()
+                .slice_consumer_retained(max_batch)
+        }
+        .unwrap()
+    }
+
+    #[test]
+    fn slice_consumer_retained_receives_values_published_before_the_join() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 2,
+        });
+        for value in 0..5u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+
+        let mut consumer = retained_consumer(&producer, 1);
+
+        assert_eq!(slice_values(&mut consumer), [0, 1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn slice_consumer_retained_skips_the_oldest_cells_of_a_wrapped_lane() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 3,
+        });
+        for value in 0..20u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+
+        let mut one = retained_consumer(&producer, 1);
+        let mut three = retained_consumer(&producer, 3);
+        let mut whole_ring = retained_consumer(&producer, 8);
+
+        assert_eq!(slice_values(&mut one), (13..20).collect::<Vec<_>>());
+        assert_eq!(slice_values(&mut three), (15..20).collect::<Vec<_>>());
+        assert_eq!(slice_values(&mut whole_ring), Vec::<u64>::new());
+    }
+
+    #[test]
+    fn slice_consumer_retained_pins_its_cells_against_the_producer() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        });
+        for value in 0..20u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+        let mut consumer = retained_consumer(&producer, 1);
+
+        assert!(producer.try_write(20).is_ok());
+        assert!(producer.try_write(21).is_err());
+
+        assert_eq!(slice_values(&mut consumer), (13..21).collect::<Vec<_>>());
+        assert!(producer.try_write(21).is_ok());
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn slice_consumer_retained_never_reads_a_torn_or_skipped_cell_while_joining_under_load() {
+        use std::sync::atomic::AtomicBool;
+
+        const WORDS: usize = 8;
+        type Cell = [u64; WORDS];
+        let config = BroadcastConfig {
+            capacity: 16,
+            producer_slots: 1,
+            consumer_slots: 2,
+        };
+        let size = QueueLayout::new::<Cell>(&config).expect("layout").total;
+        let region = Region::alloc(NonZeroUsize::new(size).unwrap()).expect("alloc");
+        // SAFETY: freshly allocated region, initialized exactly once.
+        let queue = unsafe {
+            SharedQueue::create_in_region::<Cell>(&region, &config, DEFAULT_QUEUE_IDENTIFIER)
+        }
+        .unwrap();
+        let mut producer = Producer::<Cell>::from_queue(queue.clone()).unwrap();
+        let broadcast = Broadcast::<Cell>::from_queue(queue);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+
+        let writer_stop = stop.clone();
+        let writer = std::thread::spawn(move || {
+            let mut next = 0u64;
+            while !writer_stop.load(Ordering::Relaxed) {
+                if producer.try_write([next; WORDS]).is_ok() {
+                    next += 1;
+                }
+            }
+        });
+
+        let deadline = std::time::Instant::now() + Duration::from_millis(1500);
+        let mut joins = 0usize;
+        let mut read = 0usize;
+        while std::time::Instant::now() < deadline {
+            // SAFETY: `Cell` is an array of `u64`, fully initialized, and the writer
+            // reserves one cell at a time.
+            let mut consumer =
+                unsafe { broadcast.slice_consumer_retained(NonZeroUsize::new(1).unwrap()) }
+                    .unwrap();
+            joins += 1;
+            let mut previous = None::<u64>;
+            for _ in 0..40 {
+                let Some(guard) = consumer.try_read() else {
+                    continue;
+                };
+                let bytes = guard.as_slice();
+                let words: Vec<u64> = (0..WORDS)
+                    .map(|word| u64::from_ne_bytes(bytes[word * 8..][..8].try_into().unwrap()))
+                    .collect();
+                assert!(words.iter().all(|word| *word == words[0]), "torn cell");
+                if let Some(previous) = previous {
+                    assert_eq!(words[0], previous + 1, "skipped or reordered cell");
+                }
+                previous = Some(words[0]);
+                read += 1;
+            }
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+        assert!(joins > 100 && read > 0, "joins {joins}, read {read}");
     }
 
     #[cfg(not(miri))]
