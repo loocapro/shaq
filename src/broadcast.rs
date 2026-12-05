@@ -1359,6 +1359,11 @@ impl ConsumerCore {
         self.lane(lane_index)
             .consumer_state()
             .set_cursor(self.index, next);
+        self.scan_after(lane_index);
+    }
+
+    /// Starts the next round-robin scan at the lane after `lane_index`.
+    fn scan_after(&mut self, lane_index: usize) {
         // `lane < producer_slots`, so the wrap is a conditional subtract.
         let mut scan_start_lane = lane_index.wrapping_add(1);
         if scan_start_lane == self.queue.producer_slots() {
@@ -1983,6 +1988,17 @@ impl SliceReadGuard<'_> {
         // SAFETY: the cell is published and held by this consumer's cursor.
         unsafe { payload.as_ref() }
     }
+
+    /// Releases the guard without consuming the payload. The consumer's cursor
+    /// stays on it, so the producer cannot overwrite it and a later read of
+    /// this lane, by this consumer or by one that recovers its index, returns
+    /// it again. The next read scans from the lane after this one, so the
+    /// other lanes stay readable while this payload is left in place.
+    pub fn defer(self) {
+        let mut guard = core::mem::ManuallyDrop::new(self);
+        let lane = guard.lane.get();
+        guard.consumer.scan_after(lane);
+    }
 }
 
 impl AsRef<[u8]> for SliceReadGuard<'_> {
@@ -2470,6 +2486,62 @@ mod tests {
         assert_eq!(consumer.lane_is_drained(lane), Some(false));
         drop(consumer.try_read().expect("second value"));
         assert_eq!(consumer.lane_is_drained(lane), Some(true));
+    }
+
+    fn slice_value(guard: &SliceReadGuard<'_>) -> u64 {
+        u64::from_ne_bytes(guard.as_slice().try_into().unwrap())
+    }
+
+    #[test]
+    fn slice_read_guard_defer_leaves_the_payload_and_moves_the_scan_to_the_next_lane() {
+        let mut first = create_heap_producer(BroadcastConfig {
+            capacity: 2,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let mut second = first.broadcast_handle().producer().unwrap();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut consumer = unsafe { first.broadcast_handle().slice_consumer() }.unwrap();
+        assert!(first.try_write_slice(&[1, 2]));
+        assert!(second.try_write_slice(&[3]));
+
+        let guard = consumer.try_read().expect("first lane");
+        assert_eq!(slice_value(&guard), 1);
+        guard.defer();
+        assert_eq!(consumer.lane_is_drained(first.index()), Some(false));
+        assert!(first.try_write(9).is_err());
+
+        let guard = consumer.try_read().expect("second lane");
+        assert_eq!(slice_value(&guard), 3);
+        drop(guard);
+
+        let guard = consumer.try_read().expect("deferred payload");
+        assert_eq!(slice_value(&guard), 1);
+        guard.defer();
+        assert_eq!(slice_values(&mut consumer), [1, 2]);
+        assert!(first.try_write(9).is_ok());
+    }
+
+    #[test]
+    fn slice_consumer_recovered_after_a_defer_reads_the_deferred_payload_first() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 1,
+            consumer_slots: 1,
+        });
+        let broadcast = producer.broadcast_handle();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut consumer = unsafe { broadcast.slice_consumer() }.unwrap();
+        assert!(producer.try_write_slice(&[1, 2, 3]));
+        drop(consumer.try_read().expect("first value"));
+        consumer.try_read().expect("second value").defer();
+        let index = consumer.index();
+        core::mem::forget(consumer);
+
+        // SAFETY: the forgotten consumer is never used again, so its index has
+        // no live handle, and nothing else joins or recovers concurrently.
+        let mut successor = unsafe { broadcast.recover_slice_consumer(index) }.unwrap();
+        assert_eq!(slice_values(&mut successor), [2, 3]);
     }
 
     #[test]
