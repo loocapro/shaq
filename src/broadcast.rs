@@ -1229,6 +1229,17 @@ impl ConsumerCore {
         self.queue.payload.size()
     }
 
+    /// Whether this consumer has consumed everything published on `lane` as of
+    /// the publication load below; `None` if `lane` is out of range.
+    fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        let next = *self.next_by_lane.get(lane)?;
+        // Acquire pairs with the producer's Release publication store, the same
+        // load `next_readable` uses, so a publication that completed before this
+        // call (ordered by whatever told the caller it finished) is visible
+        // here. The cursor is this consumer's own, so it needs no ordering.
+        Some(self.lanes[lane].published() <= next)
+    }
+
     /// Returns metadata for a lane containing a published value.
     fn lane_metadata(&self, lane: LaneIndex<InitializedLane>) -> LaneMetadata<'_> {
         self.lane(lane.get()).metadata(lane)
@@ -1389,6 +1400,21 @@ impl<T: Copy> Consumer<T> {
     /// [`recover`](Self::recover) it if this consumer's process dies.
     pub fn index(&self) -> usize {
         self.core.index()
+    }
+
+    /// Whether this consumer has consumed every value published on `lane` as of
+    /// this call, or `None` if `lane` is out of range.
+    ///
+    /// The call loads the lane's publication position once and compares it with
+    /// this consumer's cursor. A value whose publication completed before the
+    /// call, in the sense that something ordered after it told the caller (a
+    /// join, a channel, a flag) is counted, so `true` means no such value is
+    /// unread. A value still being written, or published concurrently with the
+    /// call, may or may not be counted; `true` can be stale by the time the
+    /// caller acts on it. A value held by an unreleased read guard is not
+    /// consumed until the guard drops.
+    pub fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        self.core.lane_is_drained(lane)
     }
 
     /// Returns a lane-free handle that shares this consumer's queue mapping.
@@ -1738,6 +1764,21 @@ impl SliceConsumer {
     /// [`recover`](Self::recover) it if this consumer's process dies.
     pub fn index(&self) -> usize {
         self.core.index()
+    }
+
+    /// Whether this consumer has consumed every value published on `lane` as of
+    /// this call, or `None` if `lane` is out of range.
+    ///
+    /// The call loads the lane's publication position once and compares it with
+    /// this consumer's cursor. A value whose publication completed before the
+    /// call, in the sense that something ordered after it told the caller (a
+    /// join, a channel, a flag) is counted, so `true` means no such value is
+    /// unread. A value still being written, or published concurrently with the
+    /// call, may or may not be counted; `true` can be stale by the time the
+    /// caller acts on it. A value held by an unreleased read guard is not
+    /// consumed until the guard drops.
+    pub fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        self.core.lane_is_drained(lane)
     }
 
     /// Number of bytes in each payload cell, discovered from the queue header.
@@ -2353,6 +2394,61 @@ mod tests {
 
         let guard = consumer.try_read().expect("remaining item");
         assert_eq!(guard.as_slice(), 13u64.to_ne_bytes());
+    }
+
+    #[test]
+    fn lane_is_drained_follows_publication_and_cursor() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let mut consumer = producer.broadcast_handle().consumer().unwrap();
+        let lane = producer.index();
+        let other_lane = 1 - lane;
+
+        assert_eq!(consumer.lane_is_drained(lane), Some(true));
+        assert_eq!(consumer.lane_is_drained(2), None);
+
+        assert!(producer.try_write_slice(&[1, 2]));
+        assert_eq!(consumer.lane_is_drained(lane), Some(false));
+        assert_eq!(consumer.lane_is_drained(other_lane), Some(true));
+
+        assert_eq!(consumer.try_read(), Some(1));
+        assert_eq!(consumer.lane_is_drained(lane), Some(false));
+        assert_eq!(consumer.try_read(), Some(2));
+        assert_eq!(consumer.lane_is_drained(lane), Some(true));
+    }
+
+    #[test]
+    fn slice_consumer_lane_is_drained_once_its_guard_drops() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 1,
+            consumer_slots: 1,
+        });
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut consumer = unsafe { producer.broadcast_handle().slice_consumer() }.unwrap();
+        let lane = producer.index();
+        assert!(producer.try_write(1).is_ok());
+
+        assert_eq!(consumer.lane_is_drained(lane), Some(false));
+        drop(consumer.try_read().expect("published value"));
+        assert_eq!(consumer.lane_is_drained(lane), Some(true));
+        assert_eq!(consumer.lane_is_drained(1), None);
+    }
+
+    #[test]
+    fn lane_is_drained_ignores_values_published_before_the_join() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 1,
+            consumer_slots: 1,
+        });
+        assert!(producer.try_write(1).is_ok());
+        let consumer = producer.broadcast_handle().consumer().unwrap();
+
+        assert_eq!(consumer.lane_is_drained(producer.index()), Some(true));
     }
 
     #[cfg(not(miri))]
