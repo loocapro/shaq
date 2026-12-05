@@ -1289,6 +1289,12 @@ impl ConsumerCore {
         Some(self.lanes[lane].published() <= next)
     }
 
+    /// Next sequence this consumer reads on `lane`; `None` if `lane` is out
+    /// of range.
+    fn lane_cursor(&self, lane: usize) -> Option<usize> {
+        self.next_by_lane.get(lane).copied()
+    }
+
     /// Returns metadata for a lane containing a published value.
     fn lane_metadata(&self, lane: LaneIndex<InitializedLane>) -> LaneMetadata<'_> {
         self.lane(lane.get()).metadata(lane)
@@ -1827,6 +1833,19 @@ impl SliceConsumer {
     /// consumed until the guard drops.
     pub fn lane_is_drained(&self, lane: usize) -> Option<bool> {
         self.core.lane_is_drained(lane)
+    }
+
+    /// The sequence of the next value this consumer reads on `lane`, or `None`
+    /// if `lane` is out of range.
+    ///
+    /// It counts the values consumed on the lane since the queue was created,
+    /// by this consumer and by every earlier owner of its index that it
+    /// [`recover`](Self::recover)ed from, so two equal readings prove that
+    /// nothing was consumed on the lane in between. A value held by an
+    /// unreleased read guard, or left by [`SliceReadGuard::defer`], is not
+    /// consumed.
+    pub fn lane_cursor(&self, lane: usize) -> Option<usize> {
+        self.core.lane_cursor(lane)
     }
 
     /// Number of bytes in each payload cell, discovered from the queue header.
@@ -2520,6 +2539,36 @@ mod tests {
         guard.defer();
         assert_eq!(slice_values(&mut consumer), [1, 2]);
         assert!(first.try_write(9).is_ok());
+    }
+
+    #[test]
+    fn slice_consumer_lane_cursor_counts_consumed_values_and_survives_recovery() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 1,
+        });
+        let broadcast = producer.broadcast_handle();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut consumer = unsafe { broadcast.slice_consumer() }.unwrap();
+        let lane = producer.index();
+        let start = consumer.lane_cursor(lane).unwrap();
+        assert_eq!(consumer.lane_cursor(2), None);
+
+        assert!(producer.try_write_slice(&[1, 2, 3]));
+        assert_eq!(consumer.lane_cursor(lane), Some(start));
+        drop(consumer.try_read().expect("first value"));
+        consumer.try_read().expect("second value").defer();
+        assert_eq!(consumer.lane_cursor(lane), Some(start + 1));
+        let index = consumer.index();
+        core::mem::forget(consumer);
+
+        // SAFETY: the forgotten consumer is never used again, so its index has
+        // no live handle, and nothing else joins or recovers concurrently.
+        let mut successor = unsafe { broadcast.recover_slice_consumer(index) }.unwrap();
+        assert_eq!(successor.lane_cursor(lane), Some(start + 1));
+        drop(successor.try_read().expect("second value"));
+        assert_eq!(successor.lane_cursor(lane), Some(start + 2));
     }
 
     #[test]
