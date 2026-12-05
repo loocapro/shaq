@@ -1229,6 +1229,11 @@ impl ConsumerCore {
         self.queue.payload.size()
     }
 
+    fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        let next = *self.next_by_lane.get(lane)?;
+        Some(self.lanes[lane].published() <= next)
+    }
+
     /// Returns metadata for a lane containing a published value.
     fn lane_metadata(&self, lane: LaneIndex<InitializedLane>) -> LaneMetadata<'_> {
         self.lane(lane.get()).metadata(lane)
@@ -1389,6 +1394,13 @@ impl<T: Copy> Consumer<T> {
     /// [`recover`](Self::recover) it if this consumer's process dies.
     pub fn index(&self) -> usize {
         self.core.index()
+    }
+
+    /// Whether this consumer has read every value published on `lane` so far,
+    /// or `None` if `lane` is out of range. A concurrent publication may or may
+    /// not be counted.
+    pub fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        self.core.lane_is_drained(lane)
     }
 
     /// Returns a lane-free handle that shares this consumer's queue mapping.
@@ -1738,6 +1750,13 @@ impl SliceConsumer {
     /// [`recover`](Self::recover) it if this consumer's process dies.
     pub fn index(&self) -> usize {
         self.core.index()
+    }
+
+    /// Whether this consumer has read every value published on `lane` so far,
+    /// or `None` if `lane` is out of range. A concurrent publication may or may
+    /// not be counted.
+    pub fn lane_is_drained(&self, lane: usize) -> Option<bool> {
+        self.core.lane_is_drained(lane)
     }
 
     /// Number of bytes in each payload cell, discovered from the queue header.
@@ -2353,6 +2372,32 @@ mod tests {
 
         let guard = consumer.try_read().expect("remaining item");
         assert_eq!(guard.as_slice(), 13u64.to_ne_bytes());
+    }
+
+    #[test]
+    fn lane_is_drained_follows_publication_and_cursor() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 4,
+            producer_slots: 2,
+            consumer_slots: 2,
+        });
+        assert!(producer.try_write(1).is_ok());
+        let mut consumer = producer.broadcast_handle().consumer().unwrap();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let mut slice_consumer = unsafe { producer.broadcast_handle().slice_consumer() }.unwrap();
+        let lane = producer.index();
+        assert_eq!(consumer.lane_is_drained(lane), Some(true));
+        assert_eq!(consumer.lane_is_drained(2), None);
+
+        assert!(producer.try_write(2).is_ok());
+        assert_eq!(consumer.lane_is_drained(lane), Some(false));
+        assert_eq!(consumer.lane_is_drained(1 - lane), Some(true));
+        assert_eq!(consumer.try_read(), Some(2));
+        assert_eq!(consumer.lane_is_drained(lane), Some(true));
+
+        assert_eq!(slice_consumer.lane_is_drained(lane), Some(false));
+        drop(slice_consumer.try_read().unwrap());
+        assert_eq!(slice_consumer.lane_is_drained(lane), Some(true));
     }
 
     #[cfg(not(miri))]
