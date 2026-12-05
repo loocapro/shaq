@@ -73,7 +73,7 @@ use std::mem::MaybeUninit;
 use std::time::Duration;
 
 use crate::error::{Error, WaitError};
-use crate::futex::{Waiters, SPIN_ATTEMPTS};
+use crate::futex::{Parked, SPIN_ATTEMPTS};
 use crate::shmem::Region;
 use crate::{CacheAlignedAtomicSize, DEFAULT_QUEUE_IDENTIFIER, VERSION};
 
@@ -391,8 +391,8 @@ struct SharedQueueHeader {
     payload_size: usize,
     payload_align: usize,
     identifier: u64,
-    /// Count of consumers blocked waiting for any lane to publish.
-    waiters: Waiters,
+    /// Set while a consumer may be blocked waiting for any lane to publish.
+    parked: Parked,
     /// Futex word for blocked consumers: bumped only when a publish wakes one
     /// (the lane cursors carry the data; this only breaks a racing wait).
     wake_seq: CacheAlignedAtomicSize,
@@ -416,7 +416,7 @@ impl SharedQueueHeader {
             payload_size: layout.payload_layout.size(),
             payload_align: layout.payload_layout.align(),
             identifier,
-            waiters: Waiters::default(),
+            parked: Parked::default(),
             wake_seq: CacheAlignedAtomicSize::default(),
         };
         // SAFETY: caller guarantees valid, uniquely-owned storage for the header.
@@ -740,7 +740,7 @@ impl SharedQueue {
     /// checks, pairing with the consumer-join fence.
     fn wake(&self) {
         let header = self.header();
-        header.waiters.bump_and_wake(&header.wake_seq);
+        header.parked.wake(&header.wake_seq);
     }
 
     /// Blocks until `check` succeeds or `timeout` elapses, sleeping on the global
@@ -756,7 +756,7 @@ impl SharedQueue {
         let spins = (SPIN_ATTEMPTS / self.producer_slots).max(1);
         let header = self.header();
         header
-            .waiters
+            .parked
             .wait_for(&header.wake_seq, spins, timeout, check)
     }
 
@@ -2842,6 +2842,166 @@ mod tests {
                 c.reserve_read_timeout(Duration::from_millis(5)),
                 Err(WaitError::Timeout)
             ));
+        }
+    }
+
+    const LOST_WAKE_BOUND: Duration = Duration::from_secs(1);
+    const PARK_PATIENCE: Duration = Duration::from_secs(10);
+
+    fn is_parked(producer: &Producer<Payload>) -> bool {
+        producer.queue.header().parked.is_parked()
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_consumer_that_times_out_leaves_its_flag_for_the_next_publish_to_clear() {
+        for create in producer_creators() {
+            let mut p = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 1,
+                consumer_slots: 1,
+            });
+            let mut c = p.broadcast_handle().consumer().unwrap();
+            assert!(!is_parked(&p));
+            assert!(c.read_timeout(Duration::from_millis(5)).is_err());
+            assert!(is_parked(&p));
+
+            p.try_write(1).unwrap();
+            assert!(!is_parked(&p));
+            assert_eq!(c.try_read(), Some(1));
+        }
+    }
+
+    fn wakes(producer: &Producer<Payload>) -> usize {
+        producer.queue.header().wake_seq.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn publishes_from_every_producer_wake_a_parked_consumer_once() {
+        for create in producer_creators() {
+            let mut first = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 2,
+                consumer_slots: 1,
+            });
+            let mut second = first.broadcast_handle().producer().unwrap();
+            first.queue.header().parked.mark_parked();
+
+            first.try_write(1).unwrap();
+            second.try_write(2).unwrap();
+            first.try_write(3).unwrap();
+
+            assert_eq!(wakes(&first), 1);
+            assert!(!is_parked(&first));
+        }
+    }
+
+    #[test]
+    fn a_consumer_killed_while_parked_costs_one_wake() {
+        for create in producer_creators() {
+            let mut p = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 1,
+                consumer_slots: 1,
+            });
+            p.queue.header().parked.mark_parked();
+
+            for value in 0..100 {
+                p.try_write(value).unwrap();
+            }
+
+            assert_eq!(wakes(&p), 1);
+            assert!(!is_parked(&p));
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn a_publish_wakes_a_parked_consumer() {
+        use std::{thread, time::Instant};
+
+        for create in producer_creators() {
+            let mut p = create(BroadcastConfig {
+                capacity: 4,
+                producer_slots: 1,
+                consumer_slots: 1,
+            });
+            let mut c = p.broadcast_handle().consumer().unwrap();
+            let consumer = thread::spawn(move || {
+                let value = c.read_timeout(PARK_PATIENCE);
+                (value, Instant::now())
+            });
+            let started = Instant::now();
+            while !is_parked(&p) && started.elapsed() < PARK_PATIENCE {
+                thread::yield_now();
+            }
+            assert!(is_parked(&p));
+
+            let published = Instant::now();
+            p.try_write(7).unwrap();
+            let (value, woke) = consumer.join().unwrap();
+            assert_eq!(value.unwrap(), 7);
+            assert!(woke.duration_since(published) < LOST_WAKE_BOUND);
+        }
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn parked_consumers_see_every_update_of_racing_publishers() {
+        use std::thread;
+
+        const PUBLISHERS: usize = 4;
+        const UPDATES: u64 = 2_000;
+        const MAX_PAUSE_NANOS: u64 = 100_000;
+        const LCG_MULTIPLIER: u64 = 6_364_136_223_846_793_005;
+        const LCG_INCREMENT: u64 = 1_442_695_040_888_963_407;
+
+        for create in producer_creators() {
+            let first = create(BroadcastConfig {
+                capacity: 8,
+                producer_slots: PUBLISHERS,
+                consumer_slots: 2,
+            });
+            let handle = first.broadcast_handle();
+            let consumers: Vec<_> = (0..2)
+                .map(|_| {
+                    let mut c = handle.consumer().unwrap();
+                    thread::spawn(move || {
+                        let mut next = [0u64; PUBLISHERS];
+                        for _ in 0..UPDATES * PUBLISHERS as u64 {
+                            let value = c.read_timeout(LOST_WAKE_BOUND).expect("no lost wake");
+                            let lane = (value / UPDATES) as usize;
+                            assert_eq!(value % UPDATES, next[lane]);
+                            next[lane] += 1;
+                        }
+                        next
+                    })
+                })
+                .collect();
+            let publishers: Vec<_> = core::iter::once(first)
+                .chain((1..PUBLISHERS).map(|_| handle.producer().unwrap()))
+                .enumerate()
+                .map(|(lane, mut p)| {
+                    thread::spawn(move || {
+                        let mut seed = lane as u64;
+                        for update in 0..UPDATES {
+                            seed = seed
+                                .wrapping_mul(LCG_MULTIPLIER)
+                                .wrapping_add(LCG_INCREMENT);
+                            thread::sleep(Duration::from_nanos((seed >> 33) % MAX_PAUSE_NANOS));
+                            while p.try_write(lane as u64 * UPDATES + update).is_err() {
+                                thread::yield_now();
+                            }
+                        }
+                    })
+                })
+                .collect();
+            for publisher in publishers {
+                publisher.join().unwrap();
+            }
+            for consumer in consumers {
+                assert_eq!(consumer.join().unwrap(), [UPDATES; PUBLISHERS]);
+            }
         }
     }
 
