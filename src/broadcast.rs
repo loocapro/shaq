@@ -295,6 +295,25 @@ impl<T> Broadcast<T> {
         SliceConsumer::from_queue(self.shared_queue.clone())
     }
 
+    /// Like [`Self::slice_consumer`], but starts each lane up to
+    /// `capacity - max_producer_batch` values behind the publication frontier,
+    /// so it also receives values published before it joined. Until it reads
+    /// them, the producer has room for only `max_producer_batch` more.
+    ///
+    /// # Safety
+    /// - The payload must satisfy [`SliceConsumer`]'s full-byte initialization
+    ///   requirement.
+    /// - No producer may reserve more than `max_producer_batch` cells at once:
+    ///   a reservation in flight during the join is not observable.
+    pub unsafe fn slice_consumer_retained(
+        &self,
+        max_producer_batch: NonZeroUsize,
+    ) -> Result<SliceConsumer, Error> {
+        Ok(SliceConsumer {
+            core: ConsumerCore::from_queue_retained(self.shared_queue.clone(), max_producer_batch)?,
+        })
+    }
+
     /// Takes over a consumer index whose owner died. A fully joined consumer
     /// resumes where the dead owner left off on each lane. If the owner died
     /// before joining every lane, recovery instead restarts every lane at its
@@ -1153,13 +1172,22 @@ struct ConsumerCore {
 
 impl ConsumerCore {
     fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
+        Self::from_queue_retained(queue, NonZeroUsize::MAX)
+    }
+
+    fn from_queue_retained(
+        queue: SharedQueue,
+        max_producer_batch: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let index = queue.acquire_consumer_index()?;
-        // Cache a view per lane (independent of `queue`) and join each at its
-        // publication frontier.
+        // Cache a view per lane (independent of `queue`) and join each lane.
         let lanes: Box<[ProducerLane]> = queue.producer_lanes().collect();
         let next_by_lane = lanes
             .iter()
-            .map(|lane| Self::join_lane(lane, index))
+            .map(|lane| {
+                lane.consumer_state()
+                    .join_retained(index, max_producer_batch.get(), || lane.published())
+            })
             .collect();
         queue.activate_consumer_index(index);
         Ok(Self {
@@ -2353,6 +2381,38 @@ mod tests {
 
         let guard = consumer.try_read().expect("remaining item");
         assert_eq!(guard.as_slice(), 13u64.to_ne_bytes());
+    }
+
+    #[test]
+    fn slice_consumer_retained_starts_up_to_capacity_minus_the_batch_behind() {
+        let mut producer = create_heap_producer(BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        });
+        let broadcast = producer.broadcast_handle();
+        let retained_values = |max_batch| {
+            // SAFETY: `Payload` is `u64`, fully initialized, and the producer
+            // reserves one cell at a time.
+            let mut consumer =
+                unsafe { broadcast.slice_consumer_retained(NonZeroUsize::new(max_batch).unwrap()) }
+                    .unwrap();
+            let mut values = Vec::new();
+            while let Some(guard) = consumer.try_read() {
+                values.push(u64::from_ne_bytes(guard.as_slice().try_into().unwrap()));
+            }
+            values
+        };
+
+        for value in 0..5u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+        assert_eq!(retained_values(1), [0, 1, 2, 3, 4]);
+        for value in 5..20u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+        assert_eq!(retained_values(1), (13..20).collect::<Vec<_>>());
+        assert_eq!(retained_values(3), (15..20).collect::<Vec<_>>());
     }
 
     #[cfg(not(miri))]

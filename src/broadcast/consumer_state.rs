@@ -248,6 +248,22 @@ impl LaneConsumerState {
         start
     }
 
+    /// Joins `consumer_index` with [`Self::join`]'s handshake, but up to
+    /// `capacity - max_producer_batch` behind the publication frontier.
+    ///
+    /// A reservation the provisional limit did not stop began at or below the
+    /// second sample and spans at most `max_producer_batch`, so it overwrites
+    /// only sequences below both starts.
+    pub(crate) fn join_retained(
+        &self,
+        consumer_index: usize,
+        max_producer_batch: usize,
+        read_published: impl Fn() -> usize,
+    ) -> usize {
+        let headroom = self.capacity - max_producer_batch.min(self.capacity);
+        self.join(consumer_index, || read_published().saturating_sub(headroom))
+    }
+
     /// Publishes consumer `consumer_index`'s progress: its next-to-read sequence
     /// `next_to_read`. The slot stores the reserve limit `next_to_read +
     /// capacity` — the lowest sequence the producer may not yet overwrite for

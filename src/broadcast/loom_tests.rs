@@ -8,8 +8,12 @@ use loom::thread;
 const CAPACITY: usize = 1;
 
 fn broadcast() -> Broadcast<usize> {
+    broadcast_with_capacity(CAPACITY)
+}
+
+fn broadcast_with_capacity(capacity: usize) -> Broadcast<usize> {
     let config = BroadcastConfig {
-        capacity: CAPACITY,
+        capacity,
         producer_slots: 1,
         consumer_slots: 1,
     };
@@ -56,6 +60,37 @@ fn joining_consumer_protects_unread_cell() {
 
         // Only dropping the guard may release the cell through consumer progress.
         drop(guard);
+    });
+}
+
+// Tests the retained join: on a wrapped lane, while the producer keeps writing,
+// the consumer must start at a cell not yet overwritten and pin it.
+#[test]
+fn retained_join_protects_its_oldest_cell() {
+    loom::model(|| {
+        let broadcast = broadcast_with_capacity(2);
+        let mut producer = broadcast.producer().unwrap();
+        assert!(producer.try_write(0).is_ok() && producer.try_write(1).is_ok());
+        let writer = thread::spawn(move || {
+            let _ = producer.try_write(2);
+            let _ = producer.try_write(3);
+        });
+
+        // SAFETY: `usize` is fully initialized and the producer reserves one
+        // cell at a time.
+        let mut consumer = unsafe { broadcast.slice_consumer_retained(NonZeroUsize::MIN) }.unwrap();
+        let next = consumer.core.next_for_lane(0);
+        let _guard = consumer.try_reserve_read();
+        writer.join().unwrap();
+
+        let published = broadcast
+            .shared_queue
+            .producer_lanes()
+            .next()
+            .unwrap()
+            .published();
+        assert!(published >= next, "publication precedes the join position");
+        assert!(published - next <= 2, "producer overwrote an unread cell");
     });
 }
 
