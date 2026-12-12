@@ -19,6 +19,10 @@ pub enum Error {
     ConsumerSlotsExhausted,
     /// A recovery index was out of range for the queue's slot count.
     InvalidIndex,
+    /// An owned recovery found the consumer index free, or held by a consumer
+    /// that joined with another owner or with none. The index was left as it
+    /// was.
+    ConsumerOwnerMismatch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,6 +61,7 @@ impl Display for Error {
             Self::ProducerSlotsExhausted => write!(f, "producer slots exhausted"),
             Self::ConsumerSlotsExhausted => write!(f, "consumer slots exhausted"),
             Self::InvalidIndex => write!(f, "invalid index"),
+            Self::ConsumerOwnerMismatch => write!(f, "consumer owner mismatch"),
         }
     }
 }

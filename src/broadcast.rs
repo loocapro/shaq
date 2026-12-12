@@ -26,6 +26,13 @@
 //! resumes where the dead owner was; an interrupted join restarts at each
 //! lane's current publication frontier.
 //!
+//! A consumer can record a [`ConsumerOwner`] in its slot when it joins
+//! ([`Broadcast::consumer_owned`], [`Broadcast::slice_consumer_owned`]). An
+//! owned recovery ([`Broadcast::recover_consumer_owned`],
+//! [`Broadcast::recover_slice_consumer_owned`]) then takes the index over only
+//! from a consumer that joined with the same owner, and leaves any other slot
+//! as it is.
+//!
 //! Dropping a producer releases its lane for reuse. A replacement continues
 //! from the lane's publication frontier, preserving unread values and consumer
 //! progress. A crashed producer's lane stays claimed; replacing it requires
@@ -57,6 +64,7 @@
 mod consumer_state;
 mod producer_lane;
 
+pub use consumer_state::ConsumerOwner;
 pub use producer_lane::LaneMetadata;
 
 use crate::sync::atomic::{AtomicU64, Ordering};
@@ -177,7 +185,18 @@ where
 
     /// Creates a new [`Consumer`] if there is a free consumer slot.
     pub fn consumer(&self) -> Result<Consumer<T>, Error> {
-        Consumer::from_queue(self.shared_queue.clone())
+        Consumer::from_queue(self.shared_queue.clone(), None)
+    }
+
+    /// Creates a new [`Consumer`] like [`Self::consumer`], recording `owner`
+    /// in its slot so that [`Self::recover_consumer_owned`] with the same owner
+    /// can take the index over if the consumer dies.
+    ///
+    /// The owner is recorded in the same compare-and-swap that claims the slot,
+    /// so the slot is never claimed without it. It stays recorded until the
+    /// slot is released.
+    pub fn consumer_owned(&self, owner: ConsumerOwner) -> Result<Consumer<T>, Error> {
+        Consumer::from_queue(self.shared_queue.clone(), Some(owner))
     }
 
     /// Takes over a consumer index whose owner died. A fully joined consumer
@@ -195,7 +214,34 @@ where
     ///   recovery/force-release operations or with producer/consumer joins or
     ///   drops on the same queue.
     pub unsafe fn recover_consumer(&self, consumer_index: usize) -> Result<Consumer<T>, Error> {
-        Consumer::recover_in_queue(self.shared_queue.clone(), consumer_index)
+        Consumer::recover_in_queue(self.shared_queue.clone(), consumer_index, None)
+    }
+
+    /// Takes over a consumer index whose owner died, like
+    /// [`Self::recover_consumer`], but only if the consumer that holds it joined
+    /// with `owner` (through [`Self::consumer_owned`] or
+    /// [`Self::slice_consumer_owned`]).
+    ///
+    /// The index is taken by a compare-and-swap of its whole slot word, owner
+    /// included. A slot that is free, that records another owner, or that
+    /// records none, is left untouched and recovery fails with
+    /// [`Error::ConsumerOwnerMismatch`]. The recovered consumer keeps `owner`
+    /// recorded.
+    ///
+    /// # Safety
+    /// - The consumer that joined `consumer_index` with `owner` must be dead,
+    ///   and no other live handle may use the index under that owner.
+    /// - Recovery must not race with another recovery or force-release on the
+    ///   same queue. Unlike [`Self::recover_consumer`], it may race with joins
+    ///   and drops of other consumers: it never writes a free slot, so a
+    ///   consumer that joins concurrently either finds the index taken or takes
+    ///   it first, and then recovery is refused.
+    pub unsafe fn recover_consumer_owned(
+        &self,
+        consumer_index: usize,
+        owner: ConsumerOwner,
+    ) -> Result<Consumer<T>, Error> {
+        Consumer::recover_in_queue(self.shared_queue.clone(), consumer_index, Some(owner))
     }
 }
 
@@ -290,7 +336,24 @@ impl<T> Broadcast<T> {
     /// - The payload must satisfy [`SliceConsumer`]'s full-byte initialization
     ///   requirement.
     pub unsafe fn slice_consumer(&self) -> Result<SliceConsumer, Error> {
-        SliceConsumer::from_queue(self.shared_queue.clone())
+        SliceConsumer::from_queue(self.shared_queue.clone(), None)
+    }
+
+    /// Creates a new [`SliceConsumer`] like [`Self::slice_consumer`], recording
+    /// `owner` in its slot so that [`Self::recover_slice_consumer_owned`] with
+    /// the same owner can take the index over if the consumer dies.
+    ///
+    /// The owner is recorded in the same compare-and-swap that claims the slot,
+    /// so the slot is never claimed without it. It stays recorded until the
+    /// slot is released.
+    ///
+    /// # Safety
+    /// - The same as [`Self::slice_consumer`].
+    pub unsafe fn slice_consumer_owned(
+        &self,
+        owner: ConsumerOwner,
+    ) -> Result<SliceConsumer, Error> {
+        SliceConsumer::from_queue(self.shared_queue.clone(), Some(owner))
     }
 
     /// Creates a new [`SliceConsumer`] that starts each lane at the oldest cell
@@ -320,7 +383,24 @@ impl<T> Broadcast<T> {
         &self,
         max_producer_batch: NonZeroUsize,
     ) -> Result<SliceConsumer, Error> {
-        SliceConsumer::from_queue_retained(self.shared_queue.clone(), max_producer_batch)
+        SliceConsumer::from_queue_retained(self.shared_queue.clone(), max_producer_batch, None)
+    }
+
+    /// Creates a new [`SliceConsumer`] like [`Self::slice_consumer_retained`],
+    /// recording `owner` in its slot as [`Self::slice_consumer_owned`] does.
+    ///
+    /// # Safety
+    /// - The same as [`Self::slice_consumer_retained`].
+    pub unsafe fn slice_consumer_retained_owned(
+        &self,
+        max_producer_batch: NonZeroUsize,
+        owner: ConsumerOwner,
+    ) -> Result<SliceConsumer, Error> {
+        SliceConsumer::from_queue_retained(
+            self.shared_queue.clone(),
+            max_producer_batch,
+            Some(owner),
+        )
     }
 
     /// Takes over a consumer index whose owner died. A fully joined consumer
@@ -338,7 +418,26 @@ impl<T> Broadcast<T> {
         &self,
         consumer_index: usize,
     ) -> Result<SliceConsumer, Error> {
-        SliceConsumer::recover_in_queue(self.shared_queue.clone(), consumer_index)
+        SliceConsumer::recover_in_queue(self.shared_queue.clone(), consumer_index, None)
+    }
+
+    /// Takes over a consumer index whose owner died, like
+    /// [`Self::recover_slice_consumer`], but only if the consumer that holds it
+    /// joined with `owner`. See [`Self::recover_consumer_owned`] for how the
+    /// slot is checked and taken.
+    ///
+    /// # Safety
+    /// - The consumer that joined `consumer_index` with `owner` must be dead,
+    ///   and no other live handle may use the index under that owner.
+    /// - The same race restrictions as [`Self::recover_consumer_owned`]:
+    ///   recovery must not race with another recovery or force-release on the
+    ///   same queue, and may race with joins and drops of other consumers.
+    pub unsafe fn recover_slice_consumer_owned(
+        &self,
+        consumer_index: usize,
+        owner: ConsumerOwner,
+    ) -> Result<SliceConsumer, Error> {
+        SliceConsumer::recover_in_queue(self.shared_queue.clone(), consumer_index, Some(owner))
     }
 
     /// Force-releases a consumer index whose owner died, returning it to the
@@ -788,14 +887,15 @@ impl SharedQueue {
             .wait_for(&header.wake_seq, spins, timeout, check)
     }
 
-    /// Claims a free consumer index in the global ownership table.
-    fn acquire_consumer_index(&self) -> Result<usize, Error> {
-        self.consumer_state.acquire()
+    /// Claims a free consumer index in the global ownership table for `owner`.
+    fn acquire_consumer_index(&self, owner: Option<ConsumerOwner>) -> Result<usize, Error> {
+        self.consumer_state.acquire(owner)
     }
 
-    /// Marks a consumer index active after every lane cursor is installed.
-    fn activate_consumer_index(&self, index: usize) {
-        self.consumer_state.activate(index);
+    /// Marks a consumer index of `owner` active after every lane cursor is
+    /// installed.
+    fn activate_consumer_index(&self, index: usize, owner: Option<ConsumerOwner>) {
+        self.consumer_state.activate(index, owner);
     }
 
     /// Releases a consumer index back to free.
@@ -804,9 +904,14 @@ impl SharedQueue {
     }
 
     /// Determines whether recovery can resume complete lane cursors or must
-    /// restart an interrupted join.
-    fn begin_consumer_recovery(&self, index: usize) -> ConsumerRecoveryMode {
-        self.consumer_state.begin_recovery(index)
+    /// restart an interrupted join. With an `owner`, recovery is refused unless
+    /// the index is held by a consumer that joined with it.
+    fn begin_consumer_recovery(
+        &self,
+        index: usize,
+        owner: Option<ConsumerOwner>,
+    ) -> Result<ConsumerRecoveryMode, Error> {
+        self.consumer_state.begin_recovery(index, owner)
     }
 
     /// Maps `file`, initializing it as a broadcast queue.
@@ -1180,28 +1285,30 @@ struct ConsumerCore {
 }
 
 impl ConsumerCore {
-    fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
-        Self::from_queue_joining(queue, Self::join_lane)
+    fn from_queue(queue: SharedQueue, owner: Option<ConsumerOwner>) -> Result<Self, Error> {
+        Self::from_queue_joining(queue, owner, Self::join_lane)
     }
 
     fn from_queue_retained(
         queue: SharedQueue,
         max_producer_batch: NonZeroUsize,
+        owner: Option<ConsumerOwner>,
     ) -> Result<Self, Error> {
-        Self::from_queue_joining(queue, |lane, index| {
+        Self::from_queue_joining(queue, owner, |lane, index| {
             Self::join_lane_retained(lane, index, max_producer_batch)
         })
     }
 
     fn from_queue_joining(
         queue: SharedQueue,
+        owner: Option<ConsumerOwner>,
         join_lane: impl Fn(&ProducerLane, usize) -> usize,
     ) -> Result<Self, Error> {
-        let index = queue.acquire_consumer_index()?;
+        let index = queue.acquire_consumer_index(owner)?;
         // Cache a view per lane (independent of `queue`) and join each lane.
         let lanes: Box<[ProducerLane]> = queue.producer_lanes().collect();
         let next_by_lane = lanes.iter().map(|lane| join_lane(lane, index)).collect();
-        queue.activate_consumer_index(index);
+        queue.activate_consumer_index(index, owner);
         Ok(Self {
             queue,
             index,
@@ -1211,11 +1318,15 @@ impl ConsumerCore {
         })
     }
 
-    fn recover_in_queue(queue: SharedQueue, index: usize) -> Result<Self, Error> {
+    fn recover_in_queue(
+        queue: SharedQueue,
+        index: usize,
+        owner: Option<ConsumerOwner>,
+    ) -> Result<Self, Error> {
         if index >= queue.consumer_slots() {
             return Err(Error::InvalidIndex);
         }
-        let recovery_mode = queue.begin_consumer_recovery(index);
+        let recovery_mode = queue.begin_consumer_recovery(index, owner)?;
         let lanes: Box<[ProducerLane]> = queue.producer_lanes().collect();
         let next_by_lane = match recovery_mode {
             ConsumerRecoveryMode::Resume => lanes
@@ -1227,7 +1338,7 @@ impl ConsumerCore {
                     .iter()
                     .map(|lane| Self::join_lane(lane, index))
                     .collect();
-                queue.activate_consumer_index(index);
+                queue.activate_consumer_index(index, owner);
                 next_by_lane
             }
         };
@@ -1437,9 +1548,9 @@ impl<T: Copy> Consumer<T> {
         broadcast.consumer()
     }
 
-    fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
+    fn from_queue(queue: SharedQueue, owner: Option<ConsumerOwner>) -> Result<Self, Error> {
         Ok(Self {
-            core: ConsumerCore::from_queue(queue)?,
+            core: ConsumerCore::from_queue(queue, owner)?,
             _marker: PhantomData,
             _invariant: PhantomData,
         })
@@ -1482,9 +1593,13 @@ impl<T: Copy> Consumer<T> {
     /// - Recovery must be serialized externally; it must not race with other
     ///   recovery/force-release operations or with producer/consumer joins or
     ///   drops on the same queue.
-    fn recover_in_queue(queue: SharedQueue, index: usize) -> Result<Self, Error> {
+    fn recover_in_queue(
+        queue: SharedQueue,
+        index: usize,
+        owner: Option<ConsumerOwner>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            core: ConsumerCore::recover_in_queue(queue, index)?,
+            core: ConsumerCore::recover_in_queue(queue, index, owner)?,
             _marker: PhantomData,
             _invariant: PhantomData,
         })
@@ -1788,18 +1903,19 @@ impl SliceConsumer {
         Broadcast::from_queue(self.core.queue.clone())
     }
 
-    fn from_queue(queue: SharedQueue) -> Result<Self, Error> {
+    fn from_queue(queue: SharedQueue, owner: Option<ConsumerOwner>) -> Result<Self, Error> {
         Ok(Self {
-            core: ConsumerCore::from_queue(queue)?,
+            core: ConsumerCore::from_queue(queue, owner)?,
         })
     }
 
     fn from_queue_retained(
         queue: SharedQueue,
         max_producer_batch: NonZeroUsize,
+        owner: Option<ConsumerOwner>,
     ) -> Result<Self, Error> {
         Ok(Self {
-            core: ConsumerCore::from_queue_retained(queue, max_producer_batch)?,
+            core: ConsumerCore::from_queue_retained(queue, max_producer_batch, owner)?,
         })
     }
 
@@ -1848,9 +1964,13 @@ impl SliceConsumer {
         unsafe { broadcast.recover_slice_consumer(index) }
     }
 
-    fn recover_in_queue(queue: SharedQueue, index: usize) -> Result<Self, Error> {
+    fn recover_in_queue(
+        queue: SharedQueue,
+        index: usize,
+        owner: Option<ConsumerOwner>,
+    ) -> Result<Self, Error> {
         Ok(Self {
-            core: ConsumerCore::recover_in_queue(queue, index)?,
+            core: ConsumerCore::recover_in_queue(queue, index, owner)?,
         })
     }
 
@@ -2974,7 +3094,7 @@ mod tests {
 
         // SAFETY: the reserved slot is initialized before publication.
         let mut guard = unsafe { producer.try_reserve_write() }.unwrap();
-        let mut consumer = Consumer::from_queue(queue.clone()).unwrap();
+        let mut consumer = Consumer::from_queue(queue.clone(), None).unwrap();
 
         assert!(consumer.try_reserve_read().is_none());
         guard.as_mut().write(42);
@@ -3645,7 +3765,7 @@ mod tests {
             consumer_slots: 1,
         };
         let queue = recovery_queue(&config);
-        let mut consumer = Consumer::from_queue(queue.clone()).unwrap();
+        let mut consumer = Consumer::from_queue(queue.clone(), None).unwrap();
 
         // A producer publishes two items and drops, releasing its lane.
         {
@@ -3677,10 +3797,10 @@ mod tests {
         // A consumer joins at sequence 0, then its process "crashes" with a read
         // position recorded (next-to-read = 1). Build that state directly (claim
         // the index, join, record the cursor) so nothing releases the slot.
-        let index = queue.acquire_consumer_index().unwrap();
+        let index = queue.acquire_consumer_index(None).unwrap();
         let lane = queue.producer_lanes().next().unwrap();
         ConsumerCore::join_lane(&lane, index);
-        queue.activate_consumer_index(index);
+        queue.activate_consumer_index(index, None);
 
         let mut producer = Producer::from_queue(queue.clone()).unwrap();
         for value in 0..3u64 {
@@ -3690,7 +3810,7 @@ mod tests {
 
         // Recovery resumes at the recorded position: it reads the unread values
         // (items 1, 2), never re-reading item 0.
-        let mut recovered = Consumer::recover_in_queue(queue.clone(), index).unwrap();
+        let mut recovered = Consumer::recover_in_queue(queue.clone(), index, None).unwrap();
         assert_eq!(recovered.index(), index);
         assert_eq!(recovered.try_read(), Some(1));
         assert_eq!(recovered.try_read(), Some(2));
@@ -3705,7 +3825,7 @@ mod tests {
             consumer_slots: 1,
         };
         let queue = recovery_queue(&config);
-        let index = queue.acquire_consumer_index().unwrap();
+        let index = queue.acquire_consumer_index(None).unwrap();
         let lane = queue.producer_lanes().next().unwrap();
         let mut producer = Producer::from_queue(queue.clone()).unwrap();
 
@@ -3720,7 +3840,7 @@ mod tests {
 
         // Recovery must restart the incomplete join at publication 4 rather than
         // interpreting the temporary limit as a completed cursor at sequence 0.
-        let mut recovered = Consumer::recover_in_queue(queue.clone(), index).unwrap();
+        let mut recovered = Consumer::recover_in_queue(queue.clone(), index, None).unwrap();
         assert_eq!(recovered.try_read(), None);
 
         assert!(producer.try_write(99).is_ok());
@@ -3739,10 +3859,10 @@ mod tests {
 
         // The only consumer index is claimed and the lane's limit recorded, then
         // its owner "crashes" (no release).
-        let index = queue.acquire_consumer_index().unwrap();
+        let index = queue.acquire_consumer_index(None).unwrap();
         let lane = queue.producer_lanes().next().unwrap();
         ConsumerCore::join_lane(&lane, index);
-        queue.activate_consumer_index(index);
+        queue.activate_consumer_index(index, None);
         let mut producer = Producer::from_queue(queue.clone()).unwrap();
         for value in 0..3u64 {
             assert!(producer.try_write(value).is_ok());
@@ -3751,7 +3871,7 @@ mod tests {
 
         // A fresh join can't proceed — the index is still owned.
         assert!(matches!(
-            Consumer::<Payload>::from_queue(queue.clone()),
+            Consumer::<Payload>::from_queue(queue.clone(), None),
             Err(Error::ConsumerSlotsExhausted)
         ));
 
@@ -3761,7 +3881,7 @@ mod tests {
             lane.consumer_state().release(index);
         }
         queue.release_consumer_index(index);
-        let mut fresh = Consumer::from_queue(queue.clone()).unwrap();
+        let mut fresh = Consumer::from_queue(queue.clone(), None).unwrap();
         assert_eq!(fresh.index(), index);
         assert_eq!(fresh.try_read(), None);
 
@@ -3779,9 +3899,177 @@ mod tests {
         };
         let queue = recovery_queue(&config);
         assert!(matches!(
-            Consumer::<Payload>::recover_in_queue(queue.clone(), 1),
+            Consumer::<Payload>::recover_in_queue(queue.clone(), 1, None),
             Err(Error::InvalidIndex)
         ));
+    }
+
+    fn owner(tag: u32) -> ConsumerOwner {
+        ConsumerOwner::new(core::num::NonZeroU32::new(tag).unwrap())
+    }
+
+    #[test]
+    fn an_owned_recovery_resumes_the_consumer_that_joined_with_its_owner() {
+        let config = BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        let queue = recovery_queue(&config);
+        let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+        let mut producer = broadcast.producer().unwrap();
+        let mut dead = broadcast.consumer_owned(owner(7)).unwrap();
+        for value in 0..3u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+        assert_eq!(dead.try_read(), Some(0));
+        let index = dead.index();
+        core::mem::forget(dead);
+
+        // SAFETY: the consumer that joined with owner 7 is forgotten and no
+        // other recovery runs.
+        let mut recovered = unsafe { broadcast.recover_consumer_owned(index, owner(7)) }.unwrap();
+
+        assert_eq!(recovered.try_read(), Some(1));
+        assert_eq!(recovered.try_read(), Some(2));
+        assert_eq!(recovered.try_read(), None);
+        assert_eq!(queue.consumer_state.owner(index), Some(owner(7)));
+    }
+
+    #[test]
+    fn an_owned_recovery_restarts_an_interrupted_owned_join_and_keeps_its_owner() {
+        let config = BroadcastConfig {
+            capacity: 4,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        let queue = recovery_queue(&config);
+        let index = queue.acquire_consumer_index(Some(owner(7))).unwrap();
+        let lane = queue.producer_lanes().next().unwrap();
+        let mut producer = Producer::from_queue(queue.clone()).unwrap();
+        for value in 0..4u64 {
+            assert!(producer.try_write(value).is_ok());
+        }
+        lane.consumer_state().set_cursor(index, 0);
+
+        let mut recovered =
+            Consumer::<Payload>::recover_in_queue(queue.clone(), index, Some(owner(7))).unwrap();
+
+        assert_eq!(recovered.try_read(), None);
+        assert!(producer.try_write(99).is_ok());
+        assert_eq!(recovered.try_read(), Some(99));
+        assert_eq!(queue.consumer_state.owner(index), Some(owner(7)));
+        assert_eq!(
+            queue.consumer_state.word(index) & u64::from(u32::MAX),
+            1,
+            "the restarted join is active"
+        );
+    }
+
+    #[test]
+    fn an_owned_recovery_leaves_the_slot_and_cursors_of_a_consumer_of_another_or_no_owner() {
+        let config = BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        for joined_with in [None, Some(owner(8))] {
+            let queue = recovery_queue(&config);
+            let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+            let mut producer = broadcast.producer().unwrap();
+            let mut holder = Consumer::<Payload>::from_queue(queue.clone(), joined_with).unwrap();
+            for value in 0..3u64 {
+                assert!(producer.try_write(value).is_ok());
+            }
+            assert_eq!(holder.try_read(), Some(0));
+            let lane = queue.producer_lanes().next().unwrap();
+            let (word, limit) = (
+                queue.consumer_state.word(holder.index()),
+                lane.consumer_state().reserve_limit(),
+            );
+
+            // SAFETY: the recovery is refused before it touches the index, so
+            // the live holder is not shared; no other recovery runs.
+            let refused = unsafe { broadcast.recover_consumer_owned(holder.index(), owner(7)) };
+
+            assert!(matches!(refused, Err(Error::ConsumerOwnerMismatch)));
+            assert_eq!(queue.consumer_state.word(holder.index()), word);
+            assert_eq!(lane.consumer_state().reserve_limit(), limit);
+            assert_eq!(holder.try_read(), Some(1));
+            assert_eq!(holder.try_read(), Some(2));
+        }
+    }
+
+    #[test]
+    fn an_owned_recovery_of_a_free_index_is_refused_and_takes_nothing() {
+        let config = BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        let queue = recovery_queue(&config);
+        let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+
+        // SAFETY: no consumer holds the index and no other recovery runs.
+        let refused = unsafe { broadcast.recover_consumer_owned(0, owner(7)) };
+
+        assert!(matches!(refused, Err(Error::ConsumerOwnerMismatch)));
+        assert_eq!(queue.consumer_state.word(0), 0);
+        let lane = queue.producer_lanes().next().unwrap();
+        assert_eq!(lane.consumer_state().reserve_limit(), usize::MAX);
+        assert_eq!(broadcast.consumer().unwrap().index(), 0);
+    }
+
+    #[test]
+    fn an_owned_slice_consumer_is_recovered_by_its_owner_and_refused_to_another() {
+        let config = BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        let queue = recovery_queue(&config);
+        let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+        let mut producer = broadcast.producer().unwrap();
+        // SAFETY: `Payload` is `u64`, whose entire representation is initialized.
+        let dead = unsafe {
+            broadcast.slice_consumer_retained_owned(NonZeroUsize::new(1).unwrap(), owner(7))
+        }
+        .unwrap();
+        assert!(producer.try_write(5).is_ok());
+        let index = dead.index();
+        core::mem::forget(dead);
+
+        // SAFETY: refused before it touches the index; no other recovery runs.
+        let other = unsafe { broadcast.recover_slice_consumer_owned(index, owner(8)) };
+        assert!(matches!(other, Err(Error::ConsumerOwnerMismatch)));
+        // SAFETY: the consumer that joined with owner 7 is forgotten and no
+        // other recovery runs; `Payload` is fully initialized.
+        let mut recovered =
+            unsafe { broadcast.recover_slice_consumer_owned(index, owner(7)) }.unwrap();
+
+        assert_eq!(recovered.try_read().unwrap().as_slice(), 5u64.to_ne_bytes());
+    }
+
+    #[test]
+    fn an_owned_consumer_is_taken_by_a_recovery_without_owner_as_before() {
+        let config = BroadcastConfig {
+            capacity: 8,
+            producer_slots: 1,
+            consumer_slots: 1,
+        };
+        let queue = recovery_queue(&config);
+        let broadcast = Broadcast::<Payload>::from_queue(queue.clone());
+        let mut producer = broadcast.producer().unwrap();
+        let dead = broadcast.consumer_owned(owner(7)).unwrap();
+        assert!(producer.try_write(5).is_ok());
+        let index = dead.index();
+        core::mem::forget(dead);
+
+        // SAFETY: the owned consumer is forgotten and no other recovery runs.
+        let mut recovered = unsafe { broadcast.recover_consumer(index) }.unwrap();
+
+        assert_eq!(recovered.try_read(), Some(5));
+        assert_eq!(queue.consumer_state.owner(index), None);
     }
 
     #[cfg(not(miri))]

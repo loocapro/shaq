@@ -5,14 +5,64 @@
 
 use crate::sync::atomic::{fence, AtomicU64, AtomicUsize, Ordering};
 use core::mem::{align_of, size_of, MaybeUninit};
+use core::num::NonZeroU32;
 use core::ptr::NonNull;
 
 use crate::error::Error;
 use crate::CacheAlignedAtomicSize;
 
+// A slot word holds the consumer's phase in its low half and the tag of the
+// owner the consumer joined with in its high half. A consumer joined without an
+// owner leaves the high half zero, so the words it writes are the phase values
+// alone, and a free slot is zero whoever held it last.
 const CONSUMER_FREE: u64 = 0;
 const CONSUMER_ACTIVE: u64 = 1;
 const CONSUMER_JOINING: u64 = 2;
+const PHASE_MASK: u64 = u32::MAX as u64;
+const OWNER_SHIFT: u32 = 32;
+
+/// A tag a consumer records in its ownership slot when it joins, so that a
+/// replacement can take the index over only from a consumer that joined with
+/// the same tag.
+///
+/// The slot of a consumer that joined without an owner records none. Recovery
+/// by index alone takes the slot whoever holds it, so a process that recovers
+/// the index of its dead predecessor cannot tell that slot from one another
+/// kind of consumer joined in the meantime. A process that joins with
+/// [`Broadcast::slice_consumer_owned`](super::Broadcast::slice_consumer_owned)
+/// or [`Broadcast::consumer_owned`](super::Broadcast::consumer_owned), records
+/// the tag beside the index, and recovers with
+/// [`Broadcast::recover_slice_consumer_owned`](super::Broadcast::recover_slice_consumer_owned)
+/// or [`Broadcast::recover_consumer_owned`](super::Broadcast::recover_consumer_owned)
+/// takes over only its predecessor's slot, and is refused one held by any
+/// other consumer.
+///
+/// The tag names a kind of consumer, not an instance: a program may use one
+/// fixed value for every consumer it runs. It does not prove the holder is dead;
+/// the caller must know that no live consumer of the same tag holds the slot
+/// before it recovers one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ConsumerOwner(NonZeroU32);
+
+impl ConsumerOwner {
+    /// An owner identified by `tag`.
+    pub const fn new(tag: NonZeroU32) -> Self {
+        Self(tag)
+    }
+
+    /// The tag this owner records in a slot.
+    pub const fn get(self) -> NonZeroU32 {
+        self.0
+    }
+
+    /// The high half of the slot words a consumer of `owner` writes.
+    const fn bits(owner: Option<Self>) -> u64 {
+        match owner {
+            Some(owner) => (owner.0.get() as u64) << OWNER_SHIFT,
+            None => 0,
+        }
+    }
+}
 
 pub(crate) enum ConsumerRecoveryMode {
     /// The global ownership slot was active, which proves the previous join
@@ -38,7 +88,8 @@ const UNCLAIMED: usize = usize::MAX;
 /// Global consumer-index ownership table.
 ///
 /// The table is a contiguous `[AtomicU64; consumer_slots]` block. Each slot is
-/// free, joining its lanes, or active.
+/// free, joining its lanes, or active, and a slot that is joining or active
+/// records the [`ConsumerOwner`] its consumer joined with, if any.
 #[derive(Clone, Copy)]
 pub(crate) struct ConsumerState {
     slots: NonNull<AtomicU64>,
@@ -86,18 +137,15 @@ impl ConsumerState {
         self.slot_count
     }
 
-    /// Claims a free consumer index in the global ownership table. The index
-    /// remains in the joining phase until every lane has installed its cursor.
-    pub(crate) fn acquire(&self) -> Result<usize, Error> {
+    /// Claims a free consumer index in the global ownership table for `owner`.
+    /// The index remains in the joining phase until every lane has installed
+    /// its cursor.
+    pub(crate) fn acquire(&self, owner: Option<ConsumerOwner>) -> Result<usize, Error> {
+        let joining = ConsumerOwner::bits(owner) | CONSUMER_JOINING;
         for index in 0..self.slot_count {
             if self
                 .slot(index)
-                .compare_exchange(
-                    CONSUMER_FREE,
-                    CONSUMER_JOINING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
+                .compare_exchange(CONSUMER_FREE, joining, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
                 return Ok(index);
@@ -106,10 +154,13 @@ impl ConsumerState {
         Err(Error::ConsumerSlotsExhausted)
     }
 
-    /// Marks a joining consumer active after all of its lane cursors have been
-    /// installed.
-    pub(crate) fn activate(&self, index: usize) {
-        self.slot(index).store(CONSUMER_ACTIVE, Ordering::Release);
+    /// Marks a joining consumer of `owner` active after all of its lane cursors
+    /// have been installed.
+    pub(crate) fn activate(&self, index: usize, owner: Option<ConsumerOwner>) {
+        self.slot(index).store(
+            ConsumerOwner::bits(owner) | CONSUMER_ACTIVE,
+            Ordering::Release,
+        );
     }
 
     /// Releases a consumer index back to free.
@@ -121,16 +172,64 @@ impl ConsumerState {
     /// has complete lane cursors and can resume them. A free or joining index is
     /// kept in the joining phase so recovery can restart every lane safely.
     ///
-    /// The caller guarantees that no live handle uses the index and serializes
-    /// recovery with joins, drops, and other recovery operations.
-    pub(crate) fn begin_recovery(&self, index: usize) -> ConsumerRecoveryMode {
+    /// Without an `owner`, the index is taken whoever holds it and the slot
+    /// records no owner from then on. The caller guarantees that no live handle
+    /// uses the index and serializes recovery with joins, drops, and other
+    /// recovery operations.
+    ///
+    /// With an `owner`, the index is taken only if its slot is joining or
+    /// active and records that owner, in one compare-and-swap of the whole word;
+    /// otherwise the slot is left as it is and recovery is refused. A free slot
+    /// is never written, so a join that races this recovery either finds the
+    /// slot taken or takes it first and makes recovery refuse. The caller
+    /// guarantees that the consumer that joined with `owner` is dead and that no
+    /// other recovery or force-release of the queue runs concurrently.
+    pub(crate) fn begin_recovery(
+        &self,
+        index: usize,
+        owner: Option<ConsumerOwner>,
+    ) -> Result<ConsumerRecoveryMode, Error> {
         let slot = self.slot(index);
-        if slot.load(Ordering::Acquire) == CONSUMER_ACTIVE {
-            ConsumerRecoveryMode::Resume
-        } else {
-            slot.store(CONSUMER_JOINING, Ordering::Release);
-            ConsumerRecoveryMode::RestartJoin
+        let Some(owner) = owner else {
+            return Ok(
+                if slot.load(Ordering::Acquire) & PHASE_MASK == CONSUMER_ACTIVE {
+                    slot.store(CONSUMER_ACTIVE, Ordering::Release);
+                    ConsumerRecoveryMode::Resume
+                } else {
+                    slot.store(CONSUMER_JOINING, Ordering::Release);
+                    ConsumerRecoveryMode::RestartJoin
+                },
+            );
+        };
+        let recorded = ConsumerOwner::bits(Some(owner));
+        let mut word = slot.load(Ordering::Acquire);
+        loop {
+            let mode = match (word & !PHASE_MASK == recorded, word & PHASE_MASK) {
+                (true, CONSUMER_ACTIVE) => ConsumerRecoveryMode::Resume,
+                (true, CONSUMER_JOINING) => ConsumerRecoveryMode::RestartJoin,
+                _ => return Err(Error::ConsumerOwnerMismatch),
+            };
+            // The word is written back unchanged: the swap only proves that the
+            // slot still held it when recovery took the index.
+            match slot.compare_exchange(word, word, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Ok(mode),
+                Err(current) => word = current,
+            }
         }
+    }
+
+    /// The owner recorded in the slot of `index`, if the slot is joining or
+    /// active and its consumer joined with one.
+    #[cfg(test)]
+    pub(crate) fn owner(&self, index: usize) -> Option<ConsumerOwner> {
+        let word = self.slot(index).load(Ordering::Acquire);
+        NonZeroU32::new((word >> OWNER_SHIFT) as u32).map(ConsumerOwner)
+    }
+
+    /// The raw ownership word of `index`.
+    #[cfg(test)]
+    pub(crate) fn word(&self, index: usize) -> u64 {
+        self.slot(index).load(Ordering::Acquire)
     }
 
     /// The global ownership word for consumer index `index`.
@@ -383,38 +482,42 @@ mod tests {
         (region, state)
     }
 
+    fn owner(tag: u32) -> ConsumerOwner {
+        ConsumerOwner::new(NonZeroU32::new(tag).unwrap())
+    }
+
     #[test]
     fn consumer_state_acquires_releases_and_recovers_indices() {
         let (_region, state) = consumer_state(2);
 
         assert_eq!(state.len(), 2);
-        assert_eq!(state.acquire().unwrap(), 0);
-        assert_eq!(state.acquire().unwrap(), 1);
+        assert_eq!(state.acquire(None).unwrap(), 0);
+        assert_eq!(state.acquire(None).unwrap(), 1);
         assert!(matches!(
-            state.acquire(),
+            state.acquire(None),
             Err(Error::ConsumerSlotsExhausted)
         ));
 
         assert!(matches!(
-            state.begin_recovery(0),
-            ConsumerRecoveryMode::RestartJoin
+            state.begin_recovery(0, None),
+            Ok(ConsumerRecoveryMode::RestartJoin)
         ));
-        state.activate(0);
+        state.activate(0, None);
         assert!(matches!(
-            state.begin_recovery(0),
-            ConsumerRecoveryMode::Resume
+            state.begin_recovery(0, None),
+            Ok(ConsumerRecoveryMode::Resume)
         ));
 
         state.release(0);
-        assert_eq!(state.acquire().unwrap(), 0);
+        assert_eq!(state.acquire(None).unwrap(), 0);
 
         state.release(1);
         assert!(matches!(
-            state.begin_recovery(1),
-            ConsumerRecoveryMode::RestartJoin
+            state.begin_recovery(1, None),
+            Ok(ConsumerRecoveryMode::RestartJoin)
         ));
         assert!(matches!(
-            state.acquire(),
+            state.acquire(None),
             Err(Error::ConsumerSlotsExhausted)
         ));
     }
@@ -425,8 +528,130 @@ mod tests {
 
         assert_eq!(state.len(), 0);
         assert!(matches!(
-            state.acquire(),
+            state.acquire(None),
             Err(Error::ConsumerSlotsExhausted)
+        ));
+    }
+
+    #[test]
+    fn a_slot_joined_without_an_owner_holds_the_words_it_always_held() {
+        let (_region, state) = consumer_state(1);
+
+        assert_eq!(state.acquire(None).unwrap(), 0);
+        assert_eq!(state.word(0), CONSUMER_JOINING);
+        state.activate(0, None);
+        assert_eq!(state.word(0), CONSUMER_ACTIVE);
+        assert_eq!(state.owner(0), None);
+        state.release(0);
+        assert_eq!(state.word(0), CONSUMER_FREE);
+    }
+
+    #[test]
+    fn an_owned_slot_records_its_owner_from_the_claim_on_and_is_free_once_released() {
+        let (_region, state) = consumer_state(1);
+
+        assert_eq!(state.acquire(Some(owner(7))).unwrap(), 0);
+        assert_eq!(state.owner(0), Some(owner(7)));
+        assert_eq!(state.word(0) & PHASE_MASK, CONSUMER_JOINING);
+        state.activate(0, Some(owner(7)));
+        assert_eq!(state.owner(0), Some(owner(7)));
+        assert_eq!(state.word(0) & PHASE_MASK, CONSUMER_ACTIVE);
+        assert!(matches!(
+            state.acquire(None),
+            Err(Error::ConsumerSlotsExhausted)
+        ));
+
+        state.release(0);
+        assert_eq!(state.word(0), CONSUMER_FREE);
+        assert_eq!(state.acquire(None).unwrap(), 0);
+    }
+
+    #[test]
+    fn an_owned_recovery_takes_the_slot_of_its_owner_in_the_phase_it_was_left() {
+        let (_region, state) = consumer_state(1);
+        state.acquire(Some(owner(7))).unwrap();
+        let joining = state.word(0);
+
+        assert!(matches!(
+            state.begin_recovery(0, Some(owner(7))),
+            Ok(ConsumerRecoveryMode::RestartJoin)
+        ));
+        assert_eq!(state.word(0), joining);
+
+        state.activate(0, Some(owner(7)));
+        let active = state.word(0);
+        assert!(matches!(
+            state.begin_recovery(0, Some(owner(7))),
+            Ok(ConsumerRecoveryMode::Resume)
+        ));
+        assert_eq!(state.word(0), active);
+    }
+
+    #[test]
+    fn an_owned_recovery_is_refused_a_slot_of_another_owner_of_none_or_free_and_leaves_it() {
+        let (_region, state) = consumer_state(1);
+        let refused = |state: &ConsumerState| {
+            let before = state.word(0);
+            let refused = matches!(
+                state.begin_recovery(0, Some(owner(7))),
+                Err(Error::ConsumerOwnerMismatch)
+            );
+            refused && state.word(0) == before
+        };
+
+        assert!(refused(&state));
+
+        state.acquire(None).unwrap();
+        assert!(refused(&state));
+        state.activate(0, None);
+        assert!(refused(&state));
+        state.release(0);
+
+        state.acquire(Some(owner(8))).unwrap();
+        assert!(refused(&state));
+        state.activate(0, Some(owner(8)));
+        assert!(refused(&state));
+        state.release(0);
+
+        state.acquire(Some(owner(7 | (1 << 31)))).unwrap();
+        assert!(refused(&state));
+    }
+
+    #[test]
+    fn a_recovery_without_an_owner_takes_an_owned_slot_and_records_no_owner() {
+        let (_region, state) = consumer_state(1);
+        state.acquire(Some(owner(7))).unwrap();
+        state.activate(0, Some(owner(7)));
+
+        assert!(matches!(
+            state.begin_recovery(0, None),
+            Ok(ConsumerRecoveryMode::Resume)
+        ));
+        assert_eq!(state.word(0), CONSUMER_ACTIVE);
+        assert!(matches!(
+            state.begin_recovery(0, Some(owner(7))),
+            Err(Error::ConsumerOwnerMismatch)
+        ));
+
+        state.release(0);
+        state.acquire(Some(owner(7))).unwrap();
+        assert!(matches!(
+            state.begin_recovery(0, None),
+            Ok(ConsumerRecoveryMode::RestartJoin)
+        ));
+        assert_eq!(state.word(0), CONSUMER_JOINING);
+    }
+
+    #[test]
+    fn the_largest_tag_keeps_the_phase_apart() {
+        let (_region, state) = consumer_state(1);
+        state.acquire(Some(owner(u32::MAX))).unwrap();
+        state.activate(0, Some(owner(u32::MAX)));
+
+        assert_eq!(state.owner(0), Some(owner(u32::MAX)));
+        assert!(matches!(
+            state.begin_recovery(0, Some(owner(u32::MAX))),
+            Ok(ConsumerRecoveryMode::Resume)
         ));
     }
 

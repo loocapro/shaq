@@ -166,3 +166,96 @@ fn a_publisher_that_finds_the_flag_cleared_loses_no_wake() {
         }
     });
 }
+
+fn owner(tag: u32) -> ConsumerOwner {
+    ConsumerOwner::new(core::num::NonZeroU32::new(tag).unwrap())
+}
+
+/// Leaves the only consumer index as a consumer of `owner` that died after it
+/// joined every lane: nothing releases the slot.
+fn killed_owned_consumer(broadcast: &Broadcast<usize>, owner: ConsumerOwner) -> usize {
+    let queue = &broadcast.shared_queue;
+    let index = queue.acquire_consumer_index(Some(owner)).unwrap();
+    for lane in queue.producer_lanes() {
+        ConsumerCore::join_lane(&lane, index);
+    }
+    queue.activate_consumer_index(index, Some(owner));
+    index
+}
+
+// Tests an owned recovery against a consumer that joins concurrently without
+// serializing with it. Recovery never frees the word it takes, so the joining
+// consumer must be refused, and recovery must take the dead owner's index.
+#[test]
+fn owned_recovery_races_a_join_without_sharing_the_index() {
+    loom::model(|| {
+        let broadcast = broadcast();
+        let index = killed_owned_consumer(&broadcast, owner(7));
+        let joiner_broadcast = broadcast.clone();
+        let joiner =
+            thread::spawn(move || joiner_broadcast.consumer().map(|consumer| consumer.index()));
+
+        // SAFETY: the consumer that joined with owner 7 is dead and no other
+        // recovery or force-release runs.
+        let recovered = unsafe { broadcast.recover_consumer_owned(index, owner(7)) };
+
+        assert!(matches!(
+            joiner.join().unwrap(),
+            Err(Error::ConsumerSlotsExhausted)
+        ));
+        assert_eq!(recovered.unwrap().index(), index);
+    });
+}
+
+// A consumer that recorded no owner joins the free index while an owned
+// recovery looks for its dead owner, which died before it claimed the index.
+// Whichever comes first, recovery is refused and the joining consumer keeps the
+// index, recorded without an owner.
+#[test]
+fn owned_recovery_of_a_free_index_never_takes_it_from_a_racing_join() {
+    loom::model(|| {
+        let broadcast = broadcast();
+        let joiner_broadcast = broadcast.clone();
+        let joiner = thread::spawn(move || joiner_broadcast.consumer().unwrap());
+
+        // SAFETY: owner 7 holds no handle and no other recovery or
+        // force-release runs.
+        let recovered = unsafe { broadcast.recover_consumer_owned(0, owner(7)) };
+
+        assert!(matches!(recovered, Err(Error::ConsumerOwnerMismatch)));
+        let joined = joiner.join().unwrap();
+        let state = &broadcast.shared_queue.consumer_state;
+        assert_eq!(state.owner(joined.index()), None);
+        assert_eq!(
+            state.word(joined.index()),
+            1,
+            "the joined consumer is active"
+        );
+    });
+}
+
+// An owned join and a join without owner race for the only index. The owner is
+// written by the swap that claims the index, so an observer never sees the
+// owned consumer's claim without its owner, and the slot records the owner
+// exactly when the owned join won.
+#[test]
+fn an_owned_join_claims_the_index_with_its_owner_in_one_step() {
+    loom::model(|| {
+        let broadcast = broadcast();
+        let owned_broadcast = broadcast.clone();
+        let owned = thread::spawn(move || owned_broadcast.consumer_owned(owner(7)).ok());
+        let observed = broadcast.shared_queue.consumer_state.word(0);
+        let plain = broadcast.consumer().ok();
+        let owned = owned.join().unwrap();
+
+        assert!(owned.is_some() != plain.is_some(), "one join wins");
+        if owned.is_some() {
+            assert!(
+                observed == 0 || observed >> 32 == 7,
+                "claimed without owner"
+            );
+        }
+        let recorded = broadcast.shared_queue.consumer_state.owner(0);
+        assert_eq!(recorded, owned.as_ref().map(|_| owner(7)));
+    });
+}
